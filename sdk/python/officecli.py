@@ -42,6 +42,7 @@ Protocol (matches ResidentServer.cs / ResidentClient.cs):
 import os
 import sys
 import json
+import math
 import time
 import socket
 import hashlib
@@ -51,11 +52,10 @@ import subprocess
 
 # Mirror officecli's TryResident busy-delivery policy (CommandBuilder.cs): a
 # generous connect timeout + a few retries with backoff, applied identically to
-# every command. The reply read itself blocks (no timeout) — like officecli's
-# PipeReadLine — trusting the resident to answer once our turn comes up in its
-# serialized queue. Because retries only re-attempt the CONNECT (before the
-# command executes), re-sending is safe even for mutations; there is no
-# "read timed out, resend" path that could double-apply.
+# every command. The reply read blocks by default (like officecli's PipeReadLine),
+# but callers can opt into a response timeout. Retries are restricted to errors
+# that happen BEFORE the request is written; once a write begins, the result is
+# uncertain and the SDK never re-sends a potentially non-idempotent mutation.
 _BUSY_CONNECT_TIMEOUT = 30.0   # = ResidentBusyConnectTimeoutMs (30000)
 _BUSY_MAX_RETRIES = 3          # = ResidentBusyMaxRetries
 # = CommandBuilder's DefaultOpenIdleSeconds. `open` upgrades a reused resident
@@ -92,9 +92,22 @@ class OfficeCliError(Exception):
     """Raised on transport/process failure (could not reach the resident).
     Business outcomes are NOT exceptions — they live in the returned envelope's
     'success' field, same as the CLI's exit code."""
-    def __init__(self, code, msg):
+    def __init__(self, code, msg, request_sent=False, retryable=False):
         super().__init__(f"[exit {code}] {msg}")
         self.code = code
+        # True means the resident may already have applied the command. Callers
+        # can inspect this before deciding whether a manual retry is safe.
+        self.request_sent = request_sent
+        # True only for a pre-write delivery failure where Document may safely
+        # probe, restart, and replay the command.
+        self.retryable = retryable
+
+
+class _TransportError(OSError):
+    """Internal error carrying the request-delivery boundary."""
+    def __init__(self, message, request_sent=False):
+        super().__init__(message)
+        self.request_sent = request_sent
 
 
 # ---------------------------------------------------------------- pipe address
@@ -139,44 +152,117 @@ def pipe_paths(file_path):
 
 
 # ---------------------------------------------------------------- transport
-# One attempt: bound the CONNECT, then block on the reply (no read timeout) —
-# exactly like officecli's TrySend (Connect(timeout) + blocking PipeReadLine).
-def _send_unix(sock_path, line, connect_timeout):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+# One attempt: bound CONNECT and, when requested, the response wait. Failures
+# after sendall begins are marked request_sent so _rpc never retries them.
+def _send_unix(sock_path, line, connect_timeout, response_timeout=None):
     try:
-        s.settimeout(connect_timeout)
-        s.connect(sock_path)
-        s.settimeout(None)                 # block on the reply; resident answers in turn
-        s.sendall(line)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise _TransportError(str(exc), request_sent=False) from exc
+    try:
+        try:
+            s.settimeout(connect_timeout)
+        except OSError as exc:
+            raise _TransportError(str(exc), request_sent=False) from exc
+        try:
+            s.connect(sock_path)
+        except OSError as exc:
+            raise _TransportError(str(exc), request_sent=False) from exc
+        try:
+            # Once sendall starts, even an exception can follow a partial write.
+            s.sendall(line)
+        except OSError as exc:
+            raise _TransportError(str(exc), request_sent=True) from exc
+        try:
+            s.settimeout(response_timeout)  # None preserves the blocking default
+        except OSError as exc:
+            raise _TransportError(str(exc), request_sent=True) from exc
         buf = b""
-        while not buf.endswith(b"\n"):
-            chunk = s.recv(65536)
-            if not chunk:
-                break
-            buf += chunk
+        try:
+            while b"\n" not in buf:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        except socket.timeout as exc:
+            raise _TransportError(
+                f"response timed out after {response_timeout}s; command result is unknown",
+                request_sent=True) from exc
+        except OSError as exc:
+            raise _TransportError(str(exc), request_sent=True) from exc
         return buf
     finally:
         s.close()
 
 
-def _send_win(pipe_path, line, connect_timeout):
+def _read_win_response(f, response_timeout):
+    """Read one named-pipe response, optionally with a wall-clock timeout.
+
+    PeekNamedPipe reports bytes already available, so the timed path never
+    enters an unbounded ReadFile call. The default remains blocking for backward
+    compatibility with commands that legitimately take a long time.
+    """
+    if response_timeout is None:
+        buf = b""
+        while b"\n" not in buf:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return buf
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    handle = msvcrt.get_osfhandle(f.fileno())
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    peek = kernel32.PeekNamedPipe
+    peek.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                     wintypes.LPVOID, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+    peek.restype = wintypes.BOOL
+    deadline = time.monotonic() + response_timeout
+    buf = b""
+    while b"\n" not in buf:
+        available = wintypes.DWORD()
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            error = ctypes.get_last_error()
+            # ERROR_BROKEN_PIPE / ERROR_NO_DATA: the peer closed; let _rpc
+            # classify an empty or incomplete response as an uncertain result.
+            if error in (109, 232):
+                break
+            raise OSError(error, ctypes.FormatError(error))
+        if available.value:
+            chunk = f.read(min(available.value, 65536))
+            if not chunk:
+                break
+            buf += chunk
+            continue
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"response timed out after {response_timeout}s; command result is unknown")
+        time.sleep(0.01)
+    return buf
+
+
+def _send_win(pipe_path, line, connect_timeout, response_timeout=None):
     deadline = time.time() + connect_timeout
     while True:                            # bound the "open" (connect) phase
         try:
             f = _builtin_open(pipe_path, "r+b", buffering=0)   # not the module open()
             break
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             # No pipe == no resident. Fail FAST, like _send_unix's connect()
             # raising ENOENT immediately — do NOT spin to the deadline. This is
             # what makes a max_retries=0 probe (_serves/alive) fail fast instead
             # of sitting through the whole connect_timeout when nothing is there.
-            raise
-        except OSError:
+            raise _TransportError(str(exc), request_sent=False) from exc
+        except OSError as exc:
             # The pipe exists but the open lost the race (e.g. ERROR_PIPE_BUSY:
             # every server instance is mid-handoff). The resident IS alive, so
             # retry until the connect deadline.
             if time.time() > deadline:
-                raise
+                raise _TransportError(str(exc), request_sent=False) from exc
             time.sleep(0.02)
     try:
         # FileIO.write (raw, buffering=0) issues a single WriteFile and may
@@ -184,25 +270,27 @@ def _send_win(pipe_path, line, connect_timeout):
         # truncated request leaves the resident blocking for a newline that
         # never comes, deadlocking the (untimed) reply read. Mirrors _send_unix's
         # sendall() and the C# client's Stream.Write.
-        view = memoryview(line)
-        sent = 0
-        while sent < len(view):
-            n = f.write(view[sent:])
-            if n is None:                  # non-blocking handle not ready (shouldn't happen)
-                continue
-            sent += n
-        buf = b""
-        while not buf.endswith(b"\n"):     # blocking read, like PipeReadLine
-            chunk = f.read(65536)
-            if not chunk:
-                break
-            buf += chunk
-        return buf
+        try:
+            view = memoryview(line)
+            sent = 0
+            while sent < len(view):
+                n = f.write(view[sent:])
+                if n is None:              # non-blocking handle not ready (shouldn't happen)
+                    continue
+                sent += n
+        except OSError as exc:
+            # WriteFile may have transferred a prefix before reporting failure.
+            raise _TransportError(str(exc), request_sent=True) from exc
+        try:
+            return _read_win_response(f, response_timeout)
+        except (OSError, TimeoutError) as exc:
+            raise _TransportError(str(exc), request_sent=True) from exc
     finally:
         f.close()
 
 
-def _rpc(sock_path, req, connect_timeout=_BUSY_CONNECT_TIMEOUT, max_retries=_BUSY_MAX_RETRIES):
+def _rpc(sock_path, req, connect_timeout=_BUSY_CONNECT_TIMEOUT,
+         max_retries=_BUSY_MAX_RETRIES, response_timeout=None):
     """Forward one request, mirroring officecli's TrySend: bounded connect + a few
     retries with backoff, then a blocking read. A retry only re-attempts the
     connect (before the command runs), so it never double-applies a mutation. If
@@ -213,17 +301,26 @@ def _rpc(sock_path, req, connect_timeout=_BUSY_CONNECT_TIMEOUT, max_retries=_BUS
     so a missing/stale pipe fails FAST instead of sleeping through ~0.3s of backoff
     — retrying a probe the resident isn't answering can't make it answer; the
     busy-retry policy is for delivering a real command to a slow-but-live pipe."""
+    if response_timeout is not None and (not isinstance(response_timeout, (int, float))
+                                         or not math.isfinite(response_timeout)
+                                         or response_timeout <= 0):
+        raise OfficeCliError(-1, "response_timeout must be a positive number")
     line = (json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8")
     send = _send_win if _IS_WIN else _send_unix
     for attempt in range(max_retries + 1):
         try:
-            raw = send(sock_path, line, connect_timeout)
+            raw = send(sock_path, line, connect_timeout, response_timeout)
             break
-        except OSError as e:
+        except _TransportError as e:
+            if e.request_sent:
+                raise OfficeCliError(-1,
+                    f"{e}; request was sent, so it was not retried",
+                    request_sent=True) from e
             if attempt >= max_retries:
                 raise OfficeCliError(-1,
                     f"resident is running but the command could not be delivered "
-                    f"(pipe busy or unresponsive); retry, or close and reopen [{e}]")
+                    f"(pipe busy or unresponsive); retry, or close and reopen [{e}]",
+                    retryable=True)
             time.sleep(0.05 * (attempt + 1))    # = TrySend's 50*(n+1)ms backoff
     # utf-8-sig: the resident's StreamWriter (Encoding.UTF8) prepends a BOM the
     # C# StreamReader strips; we must too, or json.loads chokes on the leading .
@@ -236,13 +333,19 @@ def _rpc(sock_path, req, connect_timeout=_BUSY_CONNECT_TIMEOUT, max_retries=_BUS
         # instead. officecli's TrySend now matches: its retry covers only the
         # connect phase (before the command is written); on an empty reply after a
         # successful write it returns null without re-sending, the C# equivalent of
-        # this raise. _cmd's recovery then restarts a dead resident and retries once
-        # (a fresh connect, before re-send), and _serves()/alive() (which swallow
-        # OfficeCliError) read an empty reply as "not alive".
+        # this raise. request_sent prevents _cmd's dead-resident recovery from
+        # replaying; _serves()/alive() (which swallow OfficeCliError) still read
+        # an empty reply as "not alive".
         raise OfficeCliError(-1,
-            "resident closed the connection without a response "
-            "(it may have crashed mid-command); retry, or close and reopen")
-    return json.loads(text)
+            "resident closed the connection without a response; command result "
+            "is unknown (it may have crashed mid-command and was not retried)",
+            request_sent=True)
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise OfficeCliError(-1,
+            f"resident returned malformed JSON; command result is unknown [{exc}]",
+            request_sent=True) from exc
 
 
 def _parse(resp):
@@ -275,7 +378,10 @@ def _serves(ping_path, full_path, timeout=1.0):
     Single-shot (max_retries=0): a probe should fail fast, not sit through the
     busy-retry backoff that a real command delivery uses."""
     try:
-        resp = _rpc(ping_path, {"Command": "__ping__"}, timeout, max_retries=0)
+        # A liveness probe must bound both connect and reply; otherwise a stale
+        # server that accepts but never answers makes alive() hang forever.
+        resp = _rpc(ping_path, {"Command": "__ping__"}, timeout,
+                    max_retries=0, response_timeout=timeout)
     except OfficeCliError:
         return False
     served = resp.get("Stdout", "").strip()   # ping echoes the served file path
@@ -364,12 +470,13 @@ def _run_cli(binary, argv):
 
 # ---------------------------------------------------------------- the shell
 class Document:
-    def __init__(self, path, binary="officecli", timeout=30.0):
+    def __init__(self, path, binary="officecli", timeout=30.0, response_timeout=None):
         # Canonical (Windows 8.3-expanded) so the pipe name AND the _serves()
         # path comparison both match what the resident reports.
         self.path = _canonical_path(path)
         self.bin = _resolve_binary(binary)
         self.timeout = timeout          # connect timeout (s); the reply read blocks
+        self.response_timeout = response_timeout
         self._main, self._ping = pipe_paths(self.path)
         self._restart_lock = threading.Lock()   # serialize dead-resident restarts
         self._start()
@@ -391,20 +498,26 @@ class Document:
             raise OfficeCliError(r.returncode, r.stderr or r.stdout)
 
     # -- transport primitive: build {Command,Args,Props,Json}, forward, parse --
-    def _cmd(self, command, args=None, props=None, as_json=True, timeout=None):
+    def _cmd(self, command, args=None, props=None, as_json=True, timeout=None,
+             response_timeout=None):
         # `as_json`, not `json`, so we don't shadow the imported json module.
         # timeout=None uses this Document's default (self.timeout). It bounds the
-        # CONNECT/delivery (with retries); the reply read blocks, so a legitimately
-        # slow command isn't cut off — it waits for the resident, like officecli.
+        # CONNECT/delivery (with retries). Response waiting is unlimited unless
+        # response_timeout is configured on the Document or this call.
         req = {"Command": command, "Json": as_json}
         if args:
             req["Args"] = {k: str(v) for k, v in args.items() if v is not None}
         if props is not None:
             req["Props"] = _strv(props)
         t = self.timeout if timeout is None else timeout
+        rt = self.response_timeout if response_timeout is None else response_timeout
         try:
-            return _rpc(self._main, req, t)
-        except OfficeCliError:
+            return _rpc(self._main, req, t, response_timeout=rt)
+        except OfficeCliError as exc:
+            # The request crossed the delivery boundary. It may already have
+            # mutated the document, so never restart and replay automatically.
+            if exc.request_sent or not exc.retryable:
+                raise
             # Delivery failed after _rpc's own connect retries. Use the -ping pipe
             # to tell DEAD from BUSY — officecli's own distinction (alive()):
             #   • ALIVE but main pipe unresponsive → do NOT bypass it. officecli
@@ -426,10 +539,10 @@ class Document:
             with self._restart_lock:
                 if not self.alive():
                     self._start()
-            return _rpc(self._main, req, t)
+            return _rpc(self._main, req, t, response_timeout=rt)
 
     # -- the surface: send ONE batch-shaped command, or a LIST of them ---------
-    def send(self, item, as_json=True, timeout=None):
+    def send(self, item, as_json=True, timeout=None, response_timeout=None):
         """Forward ONE command in officecli's batch-item shape and return its
         parsed result (the JSON envelope, or raw text for content commands).
 
@@ -442,21 +555,25 @@ class Document:
         officecli fields work without touching this shell.
 
         `as_json=False` requests plain-text output (view/raw/dump), mirroring the
-        CLI's --json toggle."""
+        CLI's --json toggle. `response_timeout` optionally bounds the response
+        wait in seconds after delivery; a timeout is never auto-retried."""
         command = item.get("command") or item.get("op")
         if not command:
             raise OfficeCliError(-1, "send(item): item needs a 'command' (or 'op') key")
         args = {k: v for k, v in item.items() if k not in ("command", "op", "props")}
         return _parse(self._cmd(command, args, item.get("props"),
-                                as_json=as_json, timeout=timeout))
+                                as_json=as_json, timeout=timeout,
+                                response_timeout=response_timeout))
 
-    def batch(self, items, force=True, stop_on_error=False, timeout=None):
+    def batch(self, items, force=True, stop_on_error=False, timeout=None,
+              response_timeout=None):
         """Forward officecli's `batch` command: apply a LIST of the same item
         dicts as `send` in ONE round-trip — the fast path for many writes. Same
         contract as `send`, just plural."""
         args = {"batchJson": json.dumps(items, ensure_ascii=False),
                 "force": force, "stopOnError": stop_on_error}
-        return _parse(self._cmd("batch", args, timeout=timeout))
+        return _parse(self._cmd("batch", args, timeout=timeout,
+                                response_timeout=response_timeout))
 
     def _set_idle_timeout(self, seconds):
         # Best-effort idle-timeout upgrade, served on the always-responsive ping
@@ -468,7 +585,8 @@ class Document:
         try:
             _rpc(self._ping, {"Command": "__set-idle-timeout__",
                               "Args": {"seconds": str(seconds)}},
-                 self.timeout, max_retries=0)
+                 self.timeout, max_retries=0,
+                 response_timeout=(self.response_timeout or self.timeout))
         except OfficeCliError:
             pass
 
@@ -491,7 +609,8 @@ class Document:
         # crash or the 5s write-timeout) still means "closed". A real shutdown
         # data-loss is a NON-empty error response, so it surfaces through _parse.
         try:
-            return _parse(_rpc(self._ping, {"Command": "__close__"}, self.timeout))
+            return _parse(_rpc(self._ping, {"Command": "__close__"}, self.timeout,
+                               response_timeout=self.response_timeout))
         except OfficeCliError:
             # Only swallow if the resident is actually gone. If it's still alive
             # (ping pipe was momentarily unreachable/busy), the close did NOT take
@@ -511,7 +630,8 @@ class Document:
         self.close()
 
 
-def create(path, *args, binary="officecli", timeout=30.0, auto_install=True):
+def create(path, *args, binary="officecli", timeout=30.0,
+           response_timeout=None, auto_install=True):
     """Create a blank Office document and return a live `Document` handle for it.
 
     Parallel to `open`: both return the session handle you actually work with —
@@ -536,10 +656,12 @@ def create(path, *args, binary="officecli", timeout=30.0, auto_install=True):
         raise OfficeCliError(r.returncode, r.stderr or r.stdout)
     # create auto-started a resident for the new file; bind a handle to it
     # (Document.__init__ -> _start -> _serves finds it alive, so no extra spawn).
-    return Document(full, binary=binary, timeout=timeout)
+    return Document(full, binary=binary, timeout=timeout,
+                    response_timeout=response_timeout)
 
 
-def open(path, binary="officecli", timeout=30.0, auto_install=True):
+def open(path, binary="officecli", timeout=30.0,
+         response_timeout=None, auto_install=True):
     """Open an EXISTING document and return a live `Document` handle (parallel to
     `create`, which makes a new file). `officecli open` is idempotent: it reuses a
     resident already serving this file or starts one — and if a live resident is
@@ -557,10 +679,11 @@ def open(path, binary="officecli", timeout=30.0, auto_install=True):
         its save and lose data). Retry, or close() and reopen.
 
     `timeout` bounds command DELIVERY (connect + retries) in seconds, mirroring
-    officecli's TrySend; the reply read itself blocks (a busy resident answers in
-    turn). Override per call via send(..., timeout=...) / batch(..., timeout=...);
+    officecli's TrySend. `response_timeout` optionally bounds the reply wait after
+    delivery and defaults to unlimited. Override either per call via send()/batch();
     use alive() to probe liveness."""
-    doc = Document(path, binary=_ensure_binary(binary, auto_install), timeout=timeout)
+    doc = Document(path, binary=_ensure_binary(binary, auto_install), timeout=timeout,
+                   response_timeout=response_timeout)
     # Mirror CLI `open`: when reusing a resident `create` auto-started with a
     # short 60s timeout, upgrade it to the 12min interactive window. (If _start
     # spawned `officecli open` instead, that path already set 12min; re-sending

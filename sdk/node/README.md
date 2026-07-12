@@ -53,21 +53,29 @@ await doc.send({ command: 'get', path: '/body/p[1]' });
 - `await create(path, args?, options?)` → `Document` — make a new file. Extra CLI
   flags pass through verbatim (`['--force']`, `['--type', 'docx']`).
 - `await open(path, options?)` → `Document` — open an existing file.
-- `Document.send(item, asJson = true, timeoutMs?)` — forward one command.
+- `Document.send(item, asJson = true, timeoutMs?, responseTimeoutMs?)` — forward one command.
   `asJson = false` requests plain-text output (view/raw/dump).
-- `Document.batch(items, { force = true, stopOnError = false, timeoutMs? })`.
+- `Document.batch(items, { force = true, stopOnError = false, timeoutMs?, responseTimeoutMs? })`.
 - `Document.alive(timeoutMs?)` — is a resident serving this file?
 - `Document.close()` — stop the resident (flushes to disk).
 - `install()` — run the official installer (unix only).
 
-`options`: `{ binary?, timeoutMs?, autoInstall? }`. Pass `binary` to point at a
-specific officecli; `autoInstall: false` to disable provisioning a missing CLI.
+`options`: `{ binary?, timeoutMs?, responseTimeoutMs?, autoInstall? }`. Pass
+`binary` to point at a specific officecli; `autoInstall: false` to disable
+provisioning a missing CLI. `timeoutMs` bounds connection/delivery. The optional
+`responseTimeoutMs` separately bounds how long to wait after the request has
+been sent; it defaults to unlimited so existing long-running commands keep their
+behavior.
 
 ## Errors vs business outcomes
 
 Transport/process failures throw `OfficeCliError`. Business outcomes are **not**
 exceptions — they live in the returned envelope's `success` field, exactly like
 the CLI's exit code. Check `result.success` yourself.
+
+If `error.requestSent` is `true`, the resident may already have applied the
+command. The SDK deliberately does not auto-retry that case, preventing duplicate
+adds, moves, or removals. Inspect the document state before retrying manually.
 
 ## Lifecycle
 
@@ -81,8 +89,10 @@ const d = await oc.open(f);
 await d.send(/* ... */); // no close()
 ```
 
-A dead resident is transparently restarted and the command retried once. An
-alive-but-busy pipe raises `OfficeCliError` (retry, or `close()` and reopen) —
-the SDK never bypasses a live resident, which would race its save.
+A resident that fails before receiving any request is transparently restarted
+and the command retried once. An alive-but-busy pipe raises `OfficeCliError`
+(retry, or `close()` and reopen). A disconnect, malformed response, or timeout
+after request delivery is never replayed automatically because the operation's
+result is uncertain.
 
 Licensed under Apache-2.0.

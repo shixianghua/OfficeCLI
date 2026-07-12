@@ -35,6 +35,9 @@
   "engines": {
     "node": ">=18"
   },
+  "scripts": {
+    "test": "node --test test.js"
+  },
   "dependencies": {
     "@officecli/officecli": "^1.0.0"
   }

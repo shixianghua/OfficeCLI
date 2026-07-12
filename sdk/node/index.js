@@ -48,11 +48,10 @@ const IS_MAC = process.platform === 'darwin';
 
 // Mirror officecli's TryResident busy-delivery policy (CommandBuilder.cs): a
 // generous connect timeout + a few retries with backoff, applied identically to
-// every command. The reply read itself blocks (no timeout) — like officecli's
-// PipeReadLine — trusting the resident to answer once our turn comes up in its
-// serialized queue. Retries only re-attempt the CONNECT (before the command
-// executes), so re-sending is safe even for mutations: there is no "read timed
-// out, resend" path that could double-apply.
+// every command. The reply read blocks by default (like officecli's PipeReadLine),
+// but callers can opt into a response timeout. Retries are restricted to errors
+// that happen BEFORE the request is written; once a write begins, the result is
+// uncertain and the SDK never re-sends a potentially non-idempotent mutation.
 const BUSY_CONNECT_TIMEOUT_MS = 30000; // = ResidentBusyConnectTimeoutMs
 const BUSY_MAX_RETRIES = 3;            // = ResidentBusyMaxRetries
 // = CommandBuilder's DefaultOpenIdleSeconds. open() upgrades a reused resident
@@ -83,10 +82,28 @@ const MISSING_CLI =
  * field, same as the CLI's exit code.
  */
 class OfficeCliError extends Error {
-  constructor(code, msg) {
+  constructor(code, msg, { requestSent = false, retryable = false } = {}) {
     super(`[exit ${code}] ${msg}`);
     this.name = 'OfficeCliError';
     this.code = code;
+    // True means the resident may already have applied the command. Callers may
+    // inspect this to decide whether it is safe to retry manually.
+    this.requestSent = requestSent;
+    // Internal/public diagnostic: true only for a pre-write delivery failure
+    // where Document may safely probe, restart, and replay the command.
+    this.retryable = retryable;
+  }
+}
+
+// Internal transport marker. A plain socket error does not say whether it
+// happened during connect or after write; retrying the latter can double-apply
+// add/move/remove operations, so carry that boundary explicitly.
+class TransportError extends Error {
+  constructor(message, requestSent, cause) {
+    super(message);
+    this.name = 'TransportError';
+    this.requestSent = requestSent;
+    this.cause = cause;
   }
 }
 
@@ -132,45 +149,75 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-// One attempt: bound the CONNECT, then block on the reply (no read timeout) —
-// exactly like officecli's TrySend (Connect(timeout) + blocking PipeReadLine).
-function sendOnce(sockPath, line, connectTimeoutMs) {
+// One attempt: bound CONNECT and, when requested, the response wait. Any failure
+// after socket.write begins is marked requestSent so rpc() will not retry it.
+function sendOnce(sockPath, line, connectTimeoutMs, responseTimeoutMs) {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let requestSent = false;
     const chunks = [];
     const socket = net.createConnection(sockPath);
+    let responseTimer = null;
+    const clearTimers = () => {
+      clearTimeout(connTimer);
+      if (responseTimer !== null) clearTimeout(responseTimer);
+    };
     const connTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
       socket.destroy();
-      reject(new Error(`connect timed out after ${connectTimeoutMs}ms`));
+      clearTimers();
+      reject(new TransportError(`connect timed out after ${connectTimeoutMs}ms`, false));
     }, connectTimeoutMs);
     const fail = (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(connTimer);
+      clearTimers();
       socket.destroy();
-      reject(err);
+      reject(err instanceof TransportError
+        ? err
+        : new TransportError(err.message || String(err), requestSent, err));
     };
     socket.once('connect', () => {
       clearTimeout(connTimer); // connected: stop bounding; reply read blocks
-      socket.write(line);
+      // Mark before write: an error raised during write may follow a partial
+      // kernel send, so it is not safe to assume the command did not execute.
+      requestSent = true;
+      try {
+        socket.write(line);
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      if (responseTimeoutMs !== null && responseTimeoutMs !== undefined) {
+        responseTimer = setTimeout(() => {
+          fail(new TransportError(
+            `response timed out after ${responseTimeoutMs}ms; command result is unknown`,
+            true
+          ));
+        }, responseTimeoutMs);
+      }
     });
     socket.on('data', (d) => {
+      if (settled) return;
       chunks.push(d);
       // Line protocol: the reply is one '\n'-terminated line.
-      if (d.length && d[d.length - 1] === 0x0a) {
+      if (d.includes(0x0a)) {
         if (settled) return;
         settled = true;
-        clearTimeout(connTimer);
+        clearTimers();
         socket.end();
         resolve(Buffer.concat(chunks));
       }
     });
     socket.once('end', () => {
       if (settled) return;
+      if (!requestSent) {
+        fail(new TransportError('connection closed before request delivery', false));
+        return;
+      }
       settled = true;
-      clearTimeout(connTimer);
+      clearTimers();
       resolve(Buffer.concat(chunks));
     });
     socket.once('error', fail);
@@ -195,20 +242,38 @@ function decodeLine(raw) {
  * `maxRetries` overrides the busy-retry count. Liveness probes (serves) pass 0
  * so a missing/stale pipe fails FAST instead of sleeping through the backoff.
  */
-async function rpc(sockPath, req, connectTimeoutMs = BUSY_CONNECT_TIMEOUT_MS, maxRetries = BUSY_MAX_RETRIES) {
+async function rpc(
+  sockPath,
+  req,
+  connectTimeoutMs = BUSY_CONNECT_TIMEOUT_MS,
+  maxRetries = BUSY_MAX_RETRIES,
+  responseTimeoutMs = null
+) {
+  if (responseTimeoutMs !== null && responseTimeoutMs !== undefined
+      && (!Number.isFinite(responseTimeoutMs) || responseTimeoutMs <= 0)) {
+    throw new OfficeCliError(-1, 'responseTimeoutMs must be a positive finite number');
+  }
   const line = Buffer.from(JSON.stringify(req) + '\n', 'utf8');
   let raw = null;
   for (let attempt = 0; ; attempt++) {
     try {
-      raw = await sendOnce(sockPath, line, connectTimeoutMs);
+      raw = await sendOnce(sockPath, line, connectTimeoutMs, responseTimeoutMs);
       break;
     } catch (e) {
-      // Connect/socket error only — the command never ran, so a retry is safe.
+      if (e && e.requestSent) {
+        throw new OfficeCliError(
+          -1,
+          `${e.message}; request was sent, so it was not retried`,
+          { requestSent: true }
+        );
+      }
+      // Connect error only — no request bytes were written, so retry is safe.
       if (attempt >= maxRetries) {
         throw new OfficeCliError(
           -1,
           'resident is running but the command could not be delivered ' +
-            `(pipe busy or unresponsive); retry, or close and reopen [${e.message}]`
+            `(pipe busy or unresponsive); retry, or close and reopen [${e.message}]`,
+          { retryable: true }
         );
       }
       await sleep(50 * (attempt + 1)); // = TrySend's 50*(n+1)ms backoff
@@ -220,14 +285,23 @@ async function rpc(sockPath, req, connectTimeoutMs = BUSY_CONNECT_TIMEOUT_MS, ma
     // without a complete response (e.g. crashed mid-serve). We refuse to
     // re-send — the command may already have been APPLIED before the resident
     // died, so re-sending would double-apply a non-idempotent op — and raise
-    // instead. _cmd's recovery then restarts a dead resident and retries once.
+    // instead. requestSent prevents _cmd's dead-resident recovery from replaying.
     throw new OfficeCliError(
       -1,
-      'resident closed the connection without a response ' +
-        '(it may have crashed mid-command); retry, or close and reopen'
+      'resident closed the connection without a response; command result is unknown ' +
+        '(it may have crashed mid-command and was not retried)',
+      { requestSent: true }
     );
   }
-  return JSON.parse(text);
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new OfficeCliError(
+      -1,
+      `resident returned malformed JSON; command result is unknown [${e.message}]`,
+      { requestSent: true }
+    );
+  }
 }
 
 function parseEnvelope(resp) {
@@ -264,7 +338,9 @@ async function serves(pingPath, fullPath, timeoutMs = 1000) {
   // fast, not sit through the busy-retry backoff.
   let resp;
   try {
-    resp = await rpc(pingPath, { Command: '__ping__' }, timeoutMs, 0);
+    // A liveness probe must bound both connect and reply; otherwise a stale
+    // server that accepts but never answers makes alive() hang forever.
+    resp = await rpc(pingPath, { Command: '__ping__' }, timeoutMs, 0, timeoutMs);
   } catch (e) {
     if (e instanceof OfficeCliError) return false;
     throw e;
@@ -443,12 +519,13 @@ function probeVersion(binPath) {
 
 // ---------------------------------------------------------------- the shell
 class Document {
-  constructor(filePath, binary = 'officecli', timeoutMs = 30000) {
+  constructor(filePath, binary = 'officecli', timeoutMs = 30000, responseTimeoutMs = null) {
     // Canonical (Windows 8.3-expanded) so the pipe name AND the serves() path
     // comparison both match what the resident reports.
     this.path = canonicalPath(filePath);
     this.bin = resolveBinary(binary);
-    this.timeout = timeoutMs; // connect timeout (ms); the reply read blocks
+    this.timeout = timeoutMs; // connect timeout (ms)
+    this.responseTimeout = responseTimeoutMs;
     const [main, ping] = pipePaths(this.path);
     this._main = main;
     this._ping = ping;
@@ -464,15 +541,19 @@ class Document {
     if (r.status !== 0) throw new OfficeCliError(r.status == null ? -1 : r.status, r.stderr || r.stdout);
   }
 
-  async _cmd(command, args, props, asJson = true, timeoutMs) {
+  async _cmd(command, args, props, asJson = true, timeoutMs, responseTimeoutMs) {
     const req = { Command: command, Json: asJson };
     if (args) req.Args = strMap(args);
     if (props !== null && props !== undefined) req.Props = strMap(props);
     const t = timeoutMs == null ? this.timeout : timeoutMs;
+    const rt = responseTimeoutMs === undefined ? this.responseTimeout : responseTimeoutMs;
     try {
-      return await rpc(this._main, req, t, BUSY_MAX_RETRIES);
+      return await rpc(this._main, req, t, BUSY_MAX_RETRIES, rt);
     } catch (e) {
       if (!(e instanceof OfficeCliError)) throw e;
+      // The request crossed the delivery boundary. It may already have mutated
+      // the document, so never restart and replay it automatically.
+      if (e.requestSent || !e.retryable) throw e;
       // Delivery failed. Use the -ping pipe to tell DEAD from BUSY:
       //   • ALIVE but main pipe unresponsive → do NOT bypass it (a second writer
       //     racing the live resident loses data on its save). Re-raise.
@@ -489,7 +570,7 @@ class Document {
         });
       }
       await this._restarting;
-      return await rpc(this._main, req, t, BUSY_MAX_RETRIES);
+      return await rpc(this._main, req, t, BUSY_MAX_RETRIES, rt);
     }
   }
 
@@ -502,23 +583,37 @@ class Document {
    * every other key is forwarded verbatim as a command argument. asJson=false
    * requests plain-text output (view/raw/dump), mirroring the CLI's --json.
    */
-  async send(item, asJson = true, timeoutMs) {
+  async send(item, asJson = true, timeoutMs, responseTimeoutMs) {
     const command = item.command || item.op;
     if (!command) throw new OfficeCliError(-1, "send(item): item needs a 'command' (or 'op') key");
     const args = {};
     for (const k of Object.keys(item)) {
       if (k !== 'command' && k !== 'op' && k !== 'props') args[k] = item[k];
     }
-    return parseEnvelope(await this._cmd(command, args, item.props, asJson, timeoutMs));
+    return parseEnvelope(await this._cmd(
+      command,
+      args,
+      item.props,
+      asJson,
+      timeoutMs,
+      responseTimeoutMs
+    ));
   }
 
   /**
    * Forward officecli's `batch`: apply a LIST of the same item objects as send()
    * in ONE round-trip — the fast path for many writes.
    */
-  async batch(items, { force = true, stopOnError = false, timeoutMs } = {}) {
+  async batch(items, { force = true, stopOnError = false, timeoutMs, responseTimeoutMs } = {}) {
     const args = { batchJson: JSON.stringify(items), force, stopOnError };
-    return parseEnvelope(await this._cmd('batch', args, undefined, true, timeoutMs));
+    return parseEnvelope(await this._cmd(
+      'batch',
+      args,
+      undefined,
+      true,
+      timeoutMs,
+      responseTimeoutMs
+    ));
   }
 
   // Best-effort idle-timeout upgrade over the always-responsive ping pipe.
@@ -526,7 +621,13 @@ class Document {
   // resident keeps its original idle schedule. Single-shot (maxRetries=0).
   async _setIdleTimeout(seconds) {
     try {
-      await rpc(this._ping, { Command: '__set-idle-timeout__', Args: { seconds: String(seconds) } }, this.timeout, 0);
+      await rpc(
+        this._ping,
+        { Command: '__set-idle-timeout__', Args: { seconds: String(seconds) } },
+        this.timeout,
+        0,
+        this.responseTimeout == null ? this.timeout : this.responseTimeout
+      );
     } catch (e) {
       if (!(e instanceof OfficeCliError)) throw e;
     }
@@ -545,7 +646,13 @@ class Document {
    */
   async close() {
     try {
-      return parseEnvelope(await rpc(this._ping, { Command: '__close__' }, this.timeout));
+      return parseEnvelope(await rpc(
+        this._ping,
+        { Command: '__close__' },
+        this.timeout,
+        BUSY_MAX_RETRIES,
+        this.responseTimeout
+      ));
     } catch (e) {
       if (!(e instanceof OfficeCliError)) throw e;
       // Only swallow if the resident is actually gone. If it's still alive (ping
@@ -570,12 +677,16 @@ class Document {
  * binds to THAT resident (no second spawn). Inherits officecli's semantics —
  * file_locked (close it first) / file_exists (pass '--force').
  */
-async function create(filePath, args = [], { binary = 'officecli', timeoutMs = 30000, autoInstall = true } = {}) {
+async function create(
+  filePath,
+  args = [],
+  { binary = 'officecli', timeoutMs = 30000, responseTimeoutMs = null, autoInstall = true } = {}
+) {
   const full = path.resolve(filePath);
   const bin = await ensureCliBinary(binary, autoInstall);
   const r = runCli(bin, ['create', full, ...args]);
   if (r.status !== 0) throw new OfficeCliError(r.status == null ? -1 : r.status, r.stderr || r.stdout);
-  const doc = new Document(full, bin, timeoutMs);
+  const doc = new Document(full, bin, timeoutMs, responseTimeoutMs);
   await doc._start(); // create auto-started a resident; this finds it alive (no extra spawn)
   return doc;
 }
@@ -591,9 +702,12 @@ async function create(filePath, args = [], { binary = 'officecli', timeoutMs = 3
  * the command retried once; an ALIVE-but-busy pipe raises OfficeCliError (retry,
  * or close() and reopen).
  */
-async function open(filePath, { binary = 'officecli', timeoutMs = 30000, autoInstall = true } = {}) {
+async function open(
+  filePath,
+  { binary = 'officecli', timeoutMs = 30000, responseTimeoutMs = null, autoInstall = true } = {}
+) {
   const bin = await ensureCliBinary(binary, autoInstall);
-  const doc = new Document(filePath, bin, timeoutMs);
+  const doc = new Document(filePath, bin, timeoutMs, responseTimeoutMs);
   await doc._start();
   // Mirror CLI `open`: when reusing a resident create() auto-started with a
   // short 60s timeout, upgrade it to the 12min interactive window. (If _start
