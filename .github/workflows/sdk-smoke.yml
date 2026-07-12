@@ -43,6 +43,12 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Node SDK transport unit tests
+        run: npm test --prefix sdk/node
+
+      - name: Python SDK transport unit tests
+        run: python -m unittest sdk/python/test_transport.py
+
       - name: Node SDK auto-install + round-trip
         run: node sdk/node/smoke.js
 

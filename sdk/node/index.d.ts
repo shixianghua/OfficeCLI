@@ -25,8 +25,10 @@ export type Result = Record<string, unknown> | unknown[] | string;
 export interface OpenOptions {
   /** CLI binary name or absolute path. Default "officecli". */
   binary?: string;
-  /** Command-delivery timeout in ms (connect + retries); the reply read blocks. Default 30000. */
+  /** Command-delivery timeout in ms (connect + retries). Default 30000. */
   timeoutMs?: number;
+  /** Optional wall-clock limit for the response after a request is sent. Omitted = wait indefinitely. */
+  responseTimeoutMs?: number | null;
   /** Actively install/download the CLI if missing (bundled binary, then install.sh). Default true. */
   autoInstall?: boolean;
 }
@@ -35,20 +37,26 @@ export interface BatchOptions {
   force?: boolean;
   stopOnError?: boolean;
   timeoutMs?: number;
+  /** Per-batch response limit in ms. Overrides the Document default. */
+  responseTimeoutMs?: number | null;
 }
 
 /** Raised on transport/process failure (could not reach the resident). Business
  * outcomes are NOT errors — they live in the returned envelope's `success` field. */
 export class OfficeCliError extends Error {
   code: number;
-  constructor(code: number, msg: string);
+  /** True when the resident may already have applied the command. */
+  requestSent: boolean;
+  /** True only when the SDK can safely retry because no request bytes were written. */
+  retryable: boolean;
+  constructor(code: number, msg: string, options?: { requestSent?: boolean; retryable?: boolean });
 }
 
 /** A live handle to a resident serving one document. */
 export class Document {
   readonly path: string;
   /** Forward ONE batch-shaped command; returns the parsed envelope or raw text. */
-  send(item: BatchItem, asJson?: boolean, timeoutMs?: number): Promise<Result>;
+  send(item: BatchItem, asJson?: boolean, timeoutMs?: number, responseTimeoutMs?: number | null): Promise<Result>;
   /** Forward a LIST of commands in one round-trip (the fast path for many writes). */
   batch(items: BatchItem[], options?: BatchOptions): Promise<Result>;
   /** True iff a resident is alive AND serving this file. */
@@ -64,7 +72,7 @@ export function create(filePath: string, args?: string[], options?: OpenOptions)
 /** Open an existing document and return a live handle. */
 export function open(filePath: string, options?: OpenOptions): Promise<Document>;
 
-/** Install the officecli CLI via its official installer (unix only). */
+/** Install the officecli CLI via its official cross-platform installer. */
 export function install(): void;
 
 /** [main, ping] pipe addresses for a document path (debug helper). */

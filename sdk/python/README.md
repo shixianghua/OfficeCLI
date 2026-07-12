@@ -110,6 +110,13 @@ own — run `officecli help` (or see the batch docs) for the full reference.
 - If the resident has gone (crash, idle-timeout, missing pipe), `send`/`batch`
   transparently restart it and retry once. If it's alive but the pipe is
   unresponsive (busy), they raise rather than risk racing the live resident.
+- Retries stop at the request-delivery boundary. If `error.request_sent` is
+  `True`, the operation may already have been applied and is never replayed
+  automatically; inspect document state before retrying a non-idempotent command.
+- `open(..., response_timeout=60)` or `create(..., response_timeout=60)` adds an
+  optional wall-clock response limit in seconds. Override it per operation with
+  `send(..., response_timeout=...)` or `batch(..., response_timeout=...)`.
+  Response waiting remains unlimited when omitted, preserving existing behavior.
 
 ## Versioning
 
